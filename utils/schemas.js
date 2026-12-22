@@ -78,9 +78,106 @@ const eventCreateSchema = eventBaseSchema
 
 const eventUpdateSchema = eventBaseSchema.partial();
 
+const EVENT_SORTS = [
+  'date_asc',
+  'date_desc',
+  'price_asc',
+  'price_desc',
+  'title_asc',
+  'newest',
+];
+
+const optionalNumber = (min, max) =>
+  z.preprocess(
+    emptyToUndefined,
+    z.coerce
+      .number({ message: 'Must be a number' })
+      .min(min, `Must be at least ${min}`)
+      .max(max, `Must be at most ${max}`)
+      .optional()
+  );
+
+const optionalDate = z.preprocess(
+  emptyToUndefined,
+  z.coerce.date({ message: 'Must be a valid date' }).optional()
+);
+
+const eventListQuerySchema = z
+  .object({
+    search: z.preprocess(
+      emptyToUndefined,
+      z.string().trim().max(100, 'Search must be 100 characters or fewer').optional()
+    ),
+    category: z.preprocess(
+      emptyToUndefined,
+      z.string().trim().max(150, 'Category filter is too long').optional()
+    ),
+    location: z.preprocess(
+      emptyToUndefined,
+      z.string().trim().max(100, 'Location must be 100 characters or fewer').optional()
+    ),
+    minPrice: optionalNumber(0, 100000),
+    maxPrice: optionalNumber(0, 100000),
+    dateFrom: optionalDate,
+    dateTo: optionalDate,
+    sort: z.preprocess(emptyToUndefined, z.enum(EVENT_SORTS).default('date_asc')),
+    page: z.preprocess(
+      emptyToUndefined,
+      z.coerce
+        .number({ message: 'Page must be a number' })
+        .int('Page must be a whole number')
+        .min(1, 'Page must be at least 1')
+        .default(1)
+    ),
+    limit: z.preprocess(
+      emptyToUndefined,
+      z.coerce
+        .number({ message: 'Limit must be a number' })
+        .int('Limit must be a whole number')
+        .min(1, 'Limit must be at least 1')
+        .max(24, 'Limit cannot exceed 24')
+        .default(8)
+    ),
+  })
+  .superRefine((query, ctx) => {
+    if (
+      query.minPrice !== undefined &&
+      query.maxPrice !== undefined &&
+      query.minPrice > query.maxPrice
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['minPrice'],
+        message: 'Minimum price cannot be greater than maximum price',
+      });
+    }
+    if (query.dateFrom && query.dateTo && query.dateFrom > query.dateTo) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['dateFrom'],
+        message: 'Start date cannot be after end date',
+      });
+    }
+  });
+
+const featuredQuerySchema = z.object({
+  limit: z.preprocess(
+    emptyToUndefined,
+    z.coerce
+      .number({ message: 'Limit must be a number' })
+      .int('Limit must be a whole number')
+      .min(1, 'Limit must be at least 1')
+      .max(12, 'Limit cannot exceed 12')
+      .default(6)
+  ),
+});
+
 module.exports = {
   organizationSchema,
   organizationUpdateSchema,
   eventCreateSchema,
   eventUpdateSchema,
+  eventListQuerySchema,
+  featuredQuerySchema,
+  EVENT_SORTS,
 };

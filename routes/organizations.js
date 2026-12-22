@@ -1,13 +1,57 @@
 const express = require('express');
 const { ObjectId } = require('mongodb');
 const { verifyToken, verifyNotBlocked, requireRole } = require('../middleware/auth');
-const { validateBody } = require('../middleware/validate');
-const { organizationSchema, organizationUpdateSchema } = require('../utils/schemas');
+const { validateBody, validateQuery } = require('../middleware/validate');
+const {
+  organizationSchema,
+  organizationUpdateSchema,
+  featuredQuerySchema,
+} = require('../utils/schemas');
 
 const router = express.Router();
 const organizerOnly = [verifyToken, verifyNotBlocked, requireRole('organizer')];
 
 const organizationsCollection = (req) => req.app.locals.db.collection('organizations');
+
+router.get('/featured', validateQuery(featuredQuerySchema), async (req, res) => {
+  const { limit } = req.validatedQuery;
+  const organizations = await organizationsCollection(req)
+    .aggregate([
+      { $match: { status: 'active' } },
+      {
+        $lookup: {
+          from: 'events',
+          let: { organizerEmail: '$organizerEmail' },
+          pipeline: [
+            {
+              $match: {
+                $expr: {
+                  $and: [
+                    { $eq: ['$organizationEmail', '$$organizerEmail'] },
+                    { $eq: ['$status', 'approved'] },
+                  ],
+                },
+              },
+            },
+            { $count: 'count' },
+          ],
+          as: 'approvedEvents',
+        },
+      },
+      {
+        $addFields: {
+          eventCount: {
+            $ifNull: [{ $arrayElemAt: ['$approvedEvents.count', 0] }, 0],
+          },
+        },
+      },
+      { $project: { approvedEvents: 0 } },
+      { $sort: { eventCount: -1, createdAt: -1 } },
+      { $limit: limit },
+    ])
+    .toArray();
+  res.json({ organizations });
+});
 
 router.get('/my', ...organizerOnly, async (req, res) => {
   const organization = await organizationsCollection(req).findOne({

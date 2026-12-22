@@ -1,8 +1,13 @@
 const express = require('express');
 const { ObjectId } = require('mongodb');
 const { verifyToken, verifyNotBlocked, requireRole } = require('../middleware/auth');
-const { validateBody } = require('../middleware/validate');
-const { eventCreateSchema, eventUpdateSchema } = require('../utils/schemas');
+const { validateBody, validateQuery } = require('../middleware/validate');
+const {
+  eventCreateSchema,
+  eventUpdateSchema,
+  eventListQuerySchema,
+  featuredQuerySchema,
+} = require('../utils/schemas');
 
 const router = express.Router();
 const organizerOnly = [verifyToken, verifyNotBlocked, requireRole('organizer')];
@@ -12,6 +17,8 @@ const organizationsCollection = (req) => req.app.locals.db.collection('organizat
 const bookingsCollection = (req) => req.app.locals.db.collection('bookings');
 
 const FREE_ORGANIZER_EVENT_LIMIT = 3;
+
+const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 const findOwnedEvent = async (req) => {
   const { id } = req.params;
@@ -41,6 +48,106 @@ router.get('/mine', ...organizerOnly, async (req, res) => {
     .sort({ createdAt: -1 })
     .toArray();
   res.json({ events });
+});
+
+router.get('/featured', validateQuery(featuredQuerySchema), async (req, res) => {
+  const { limit } = req.validatedQuery;
+  const events = await eventsCollection(req)
+    .find({ status: 'approved', date: { $gte: new Date() } })
+    .sort({ date: 1 })
+    .limit(limit)
+    .toArray();
+  res.json({ events });
+});
+
+router.get('/', validateQuery(eventListQuerySchema), async (req, res) => {
+  const query = req.validatedQuery;
+  const filter = { status: 'approved' };
+
+  if (query.search) {
+    const pattern = new RegExp(escapeRegex(query.search), 'i');
+    filter.$or = [
+      { title: pattern },
+      { organizationName: pattern },
+      { location: pattern },
+      { category: pattern },
+    ];
+  }
+
+  if (query.category) {
+    const categories = query.category
+      .split(',')
+      .map((value) => value.trim())
+      .filter(Boolean)
+      .slice(0, 10);
+    if (categories.length > 0) {
+      filter.category = {
+        $in: categories.map((value) => new RegExp(`^${escapeRegex(value)}$`, 'i')),
+      };
+    }
+  }
+
+  if (query.location) {
+    filter.location = new RegExp(`^${escapeRegex(query.location)}$`, 'i');
+  }
+
+  if (query.minPrice !== undefined || query.maxPrice !== undefined) {
+    filter.price = {};
+    if (query.minPrice !== undefined) filter.price.$gte = query.minPrice;
+    if (query.maxPrice !== undefined) filter.price.$lte = query.maxPrice;
+  }
+
+  if (query.dateFrom || query.dateTo) {
+    filter.date = {};
+    if (query.dateFrom) filter.date.$gte = query.dateFrom;
+    if (query.dateTo) filter.date.$lte = query.dateTo;
+  }
+
+  const sortMap = {
+    date_asc: { date: 1 },
+    date_desc: { date: -1 },
+    price_asc: { price: 1 },
+    price_desc: { price: -1 },
+    title_asc: { title: 1 },
+    newest: { createdAt: -1 },
+  };
+  const sort = { ...sortMap[query.sort], _id: -1 };
+  const skip = (query.page - 1) * query.limit;
+
+  const collection = eventsCollection(req);
+  const [events, total] = await Promise.all([
+    collection.find(filter).sort(sort).skip(skip).limit(query.limit).toArray(),
+    collection.countDocuments(filter),
+  ]);
+
+  const pages = total === 0 ? 0 : Math.ceil(total / query.limit);
+  res.json({
+    events,
+    pagination: {
+      page: query.page,
+      limit: query.limit,
+      total,
+      pages,
+      hasNextPage: query.page < pages,
+      hasPrevPage: query.page > 1 && pages > 0,
+    },
+  });
+});
+
+router.get('/:id', async (req, res) => {
+  const { id } = req.params;
+  if (!ObjectId.isValid(id)) {
+    return res.status(400).json({ code: 'INVALID_ID', message: 'Invalid event id.' });
+  }
+
+  const event = await eventsCollection(req).findOne({
+    _id: new ObjectId(id),
+    status: 'approved',
+  });
+  if (!event) {
+    return res.status(404).json({ code: 'NOT_FOUND', message: 'Event not found.' });
+  }
+  return res.json({ event });
 });
 
 router.post('/', ...organizerOnly, validateBody(eventCreateSchema), async (req, res) => {
