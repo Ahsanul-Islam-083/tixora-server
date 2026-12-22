@@ -5,6 +5,8 @@ const { MongoClient, ServerApiVersion } = require('mongodb');
 
 dotenv.config();
 
+const { verifyToken, verifyNotBlocked } = require('./middleware/auth');
+
 const app = express();
 const port = Number(process.env.PORT) || 8080;
 const clientUrl = process.env.CLIENT_URL || 'http://localhost:3000';
@@ -42,6 +44,22 @@ async function start() {
 
   app.locals.db = db;
   app.locals.client = client;
+
+  app.get('/api/auth/me', verifyToken, verifyNotBlocked, (req, res) => {
+    const user = req.dbUser;
+    res.json({
+      user: {
+        id: user._id ? user._id.toString() : user.id,
+        name: user.name,
+        email: user.email,
+        image: user.image || null,
+        role: user.role || 'attendee',
+        isBlocked: Boolean(user.isBlocked),
+        isPremium: Boolean(user.isPremium),
+        createdAt: user.createdAt,
+      },
+    });
+  });
 
   app.listen(port, () => {
     console.log(`Tixora API listening on port ${port}`);
