@@ -6,6 +6,7 @@ const { MongoClient, ServerApiVersion } = require('mongodb');
 dotenv.config();
 
 const { verifyToken, verifyNotBlocked } = require('./middleware/auth');
+const organizationsRouter = require('./routes/organizations');
 
 const app = express();
 const port = Number(process.env.PORT) || 8080;
@@ -58,6 +59,19 @@ async function start() {
         isPremium: Boolean(user.isPremium),
         createdAt: user.createdAt,
       },
+    });
+  });
+
+  app.use('/api/organizations', organizationsRouter);
+
+  app.use((err, req, res, next) => {
+    console.error('Unhandled API error:', err);
+    if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
+      return res.status(400).json({ code: 'INVALID_JSON', message: 'Invalid JSON body.' });
+    }
+    return res.status(500).json({
+      code: 'INTERNAL_ERROR',
+      message: 'An unexpected server error occurred.',
     });
   });
 
