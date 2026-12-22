@@ -1,0 +1,54 @@
+const express = require('express');
+const cors = require('cors');
+const dotenv = require('dotenv');
+const { MongoClient, ServerApiVersion } = require('mongodb');
+
+dotenv.config();
+
+const app = express();
+const port = Number(process.env.PORT) || 8080;
+const clientUrl = process.env.CLIENT_URL || 'http://localhost:3000';
+
+app.use(
+  cors({
+    origin: clientUrl,
+    credentials: true,
+  })
+);
+app.use(express.json({ limit: '1mb' }));
+
+app.get('/', (req, res) => {
+  res.json({ name: 'Tixora API', status: 'ok' });
+});
+
+app.get('/api/health', (req, res) => {
+  res.json({ status: 'ok', service: 'tixora-server' });
+});
+
+const uri = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017';
+const dbName = process.env.DB_NAME || 'tixoraDb';
+
+const client = new MongoClient(uri, {
+  serverApi: {
+    version: ServerApiVersion.v1,
+    strict: true,
+    deprecationErrors: true,
+  },
+});
+
+async function start() {
+  await client.connect();
+  const db = client.db(dbName);
+
+  app.locals.db = db;
+  app.locals.client = client;
+
+  app.listen(port, () => {
+    console.log(`Tixora API listening on port ${port}`);
+  });
+}
+
+start().catch((error) => {
+  console.error('Failed to start Tixora API:', error);
+  process.exit(1);
+});
