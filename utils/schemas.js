@@ -202,6 +202,119 @@ const cancelBookingSchema = z
   })
   .default({});
 
+const adminPageField = z.preprocess(
+  emptyToUndefined,
+  z.coerce
+    .number({ message: 'Page must be a number' })
+    .int('Page must be a whole number')
+    .min(1, 'Page must be at least 1')
+    .default(1)
+);
+
+const adminLimitField = z.preprocess(
+  emptyToUndefined,
+  z.coerce
+    .number({ message: 'Limit must be a number' })
+    .int('Limit must be a whole number')
+    .min(1, 'Limit must be at least 1')
+    .max(50, 'Limit cannot exceed 50')
+    .default(10)
+);
+
+const adminSearchField = z.preprocess(
+  emptyToUndefined,
+  z.string().trim().max(100, 'Search must be 100 characters or fewer').optional()
+);
+
+const optionalBooleanQuery = z.preprocess((value) => {
+  if (value === '' || value === undefined || value === null) return undefined;
+  if (value === true || value === 'true') return true;
+  if (value === false || value === 'false') return false;
+  return value;
+}, z.boolean({ message: 'Must be true or false' }).optional());
+
+const adminUsersQuerySchema = z.object({
+  search: adminSearchField,
+  role: z.preprocess(
+    emptyToUndefined,
+    z.enum(['attendee', 'organizer', 'admin']).optional()
+  ),
+  blocked: optionalBooleanQuery,
+  sort: z.preprocess(
+    emptyToUndefined,
+    z.enum(['newest', 'oldest', 'name_asc', 'email_asc']).default('newest')
+  ),
+  page: adminPageField,
+  limit: adminLimitField,
+});
+
+const adminEventsQuerySchema = z.object({
+  search: adminSearchField,
+  status: z.preprocess(
+    emptyToUndefined,
+    z.enum(['pending', 'approved', 'rejected']).optional()
+  ),
+  sort: z.preprocess(
+    emptyToUndefined,
+    z.enum(['newest', 'date_asc', 'date_desc', 'price_asc', 'price_desc']).default('newest')
+  ),
+  page: adminPageField,
+  limit: adminLimitField,
+});
+
+const adminPaymentsQuerySchema = z.object({
+  search: adminSearchField,
+  paymentType: z.preprocess(
+    emptyToUndefined,
+    z.enum(['ticket', 'premium']).optional()
+  ),
+  paymentStatus: z.preprocess(
+    emptyToUndefined,
+    z.enum(['pending', 'paid', 'cancelled', 'failed']).optional()
+  ),
+  sort: z.preprocess(
+    emptyToUndefined,
+    z.enum(['newest', 'amount_desc', 'amount_asc']).default('newest')
+  ),
+  page: adminPageField,
+  limit: adminLimitField,
+});
+
+const adminBookingsQuerySchema = z.object({
+  search: adminSearchField,
+  status: z.preprocess(
+    emptyToUndefined,
+    z.enum(['pending', 'paid', 'completed', 'cancelled']).optional()
+  ),
+  sort: z.preprocess(
+    emptyToUndefined,
+    z.enum(['newest', 'oldest', 'amount_desc']).default('newest')
+  ),
+  page: adminPageField,
+  limit: adminLimitField,
+});
+
+const updateRoleSchema = z.object({
+  role: z.enum(['attendee', 'organizer', 'admin'], {
+    message: 'Role must be attendee, organizer, or admin',
+  }),
+});
+
+const blockUserSchema = z.object({
+  blocked: z.boolean({ message: 'blocked must be true or false' }),
+});
+
+const rejectEventSchema = z
+  .object({
+    reason: z
+      .string()
+      .trim()
+      .min(5, 'Rejection reason must be at least 5 characters')
+      .max(500, 'Rejection reason must be 500 characters or fewer')
+      .optional(),
+  })
+  .default({});
+
 module.exports = {
   organizationSchema,
   organizationUpdateSchema,
@@ -212,5 +325,12 @@ module.exports = {
   checkoutSchema,
   sessionIdSchema,
   cancelBookingSchema,
+  adminUsersQuerySchema,
+  adminEventsQuerySchema,
+  adminPaymentsQuerySchema,
+  adminBookingsQuerySchema,
+  updateRoleSchema,
+  blockUserSchema,
+  rejectEventSchema,
   EVENT_SORTS,
 };

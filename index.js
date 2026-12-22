@@ -11,6 +11,8 @@ const eventsRouter = require('./routes/events');
 const paymentsRouter = require('./routes/payments');
 const bookingsRouter = require('./routes/bookings');
 const statsRouter = require('./routes/stats');
+const adminRouter = require('./routes/admin');
+const { ensureIndexes } = require('./services/indexes');
 
 const app = express();
 const port = Number(process.env.PORT) || 8080;
@@ -50,6 +52,8 @@ async function start() {
   app.locals.db = db;
   app.locals.client = client;
 
+  await ensureIndexes(db);
+
   app.get('/api/auth/me', verifyToken, verifyNotBlocked, (req, res) => {
     const user = req.dbUser;
     res.json({
@@ -71,6 +75,14 @@ async function start() {
   app.use('/api/payments', paymentsRouter);
   app.use('/api/bookings', bookingsRouter);
   app.use('/api/stats', statsRouter);
+  app.use('/api/admin', adminRouter);
+
+  app.use((req, res) => {
+    res.status(404).json({
+      code: 'ROUTE_NOT_FOUND',
+      message: 'The requested API route was not found.',
+    });
+  });
 
   app.use((err, req, res, next) => {
     console.error('Unhandled API error:', err);
