@@ -7,6 +7,7 @@ dotenv.config();
 
 const { verifyToken, verifyNotBlocked } = require('./middleware/auth');
 const organizationsRouter = require('./routes/organizations');
+const eventsRouter = require('./routes/events');
 
 const app = express();
 const port = Number(process.env.PORT) || 8080;
@@ -63,6 +64,7 @@ async function start() {
   });
 
   app.use('/api/organizations', organizationsRouter);
+  app.use('/api/events', eventsRouter);
 
   app.use((err, req, res, next) => {
     console.error('Unhandled API error:', err);
