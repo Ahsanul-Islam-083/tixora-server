@@ -1,6 +1,6 @@
 # Tixora Server
 
-Express 5 + MongoDB REST API for **Tixora**, an event discovery and ticketing platform with attendee, organizer, and admin roles, Stripe Checkout payments, seat inventory protection, and role-based dashboards.
+Express 5 + MongoDB REST API for **Tixora**, an event discovery and ticketing platform with attendee, organizer, and admin roles, Stripe Checkout payments created through the client checkout route, server-verified fulfillment, and role-based dashboards.
 
 ## Tech Stack
 
@@ -8,7 +8,7 @@ Express 5 + MongoDB REST API for **Tixora**, an event discovery and ticketing pl
 - MongoDB Node driver 7
 - Zod 4 validation
 - Better Auth JWTs verified with `jose-cjs` through the client's remote JWKS endpoint
-- Stripe Checkout (test/sandbox mode)
+- Stripe Checkout in test/sandbox mode (session creation in the Next.js client; verification in this API)
 - `dotenv`, `cors`
 
 ## Project Structure
@@ -21,13 +21,15 @@ tixora-server/
 │   └── validate.js           # Zod body/query validation middleware
 ├── routes/
 │   ├── organizations.js      # Organizer-owned organization CRUD + featured orgs
-│   ├── events.js             # Public catalog, featured events, organizer event CRUD
-│   ├── payments.js           # Ticket checkout/verify/cancel, premium upgrade, payment history
+│   ├── events.js             # Catalog, featured events, event CRUD, paid ticket fulfillment
+│   ├── payments.js           # Own payment history
+│   ├── users.js              # Server-verified organizer premium upgrade
 │   ├── bookings.js           # Booking history, attendee cancel, organizer completion
 │   ├── stats.js              # Public, attendee, and organizer dashboard stats
 │   └── admin.js              # Admin stats, users, roles, blocks, events, payments, bookings
 ├── services/
-│   ├── bookingService.js     # Seat hold release, cancellation, completion transitions
+│   ├── stripeService.js      # Stripe client, session retrieval, Stripe id/error helpers
+│   ├── bookingService.js     # Hold release, cancellation, completion transitions
 │   └── indexes.js            # MongoDB indexes (unique + partial unique)
 ├── utils/
 │   └── schemas.js            # Zod schemas for bodies, queries, and validation rules
@@ -46,12 +48,13 @@ Create `tixora-server/.env` from `.env.example`:
 | `PORT` | No | API port, default `8080` |
 | `MONGODB_URI` | Yes | MongoDB Atlas or local connection URI |
 | `DB_NAME` | No | Database name, default `tixoraDb` (must match the client) |
-| `CLIENT_URL` | Yes | Client origin used for CORS, Stripe redirects, and JWKS fetch |
-| `STRIPE_SECRET_KEY` | Yes | Stripe **test** secret key (`sk_test_...`) |
-| `STRIPE_PREMIUM_PRICE_ID` | No | Optional Stripe Price ID for premium; when blank, a $49 inline one-time price is used |
+| `CLIENT_URL` | Yes | Client origin used for CORS and JWKS fetch |
+| `STRIPE_SECRET_KEY` | Yes | Stripe **test** secret key (`sk_test_...`) used to retrieve and verify Checkout Sessions |
 | `ADMIN_EMAIL` | Yes for seed | Admin login email |
 | `ADMIN_PASSWORD` | Yes for seed | Admin password (at least 8 characters) |
 | `ADMIN_NAME` | No | Admin display name |
+
+The Stripe Price ID is configured in `tixora-client/.env.local` as `STRIPE_PREMIUM_PRICE_ID`; the client's checkout route also needs the same `STRIPE_SECRET_KEY`.
 
 Never commit `.env`; it is gitignored.
 
@@ -97,7 +100,7 @@ Never commit `.env`; it is gitignored.
 - `verifyNotBlocked` loads the current user from MongoDB on every request. Blocked users get `403 ACCOUNT_BLOCKED`, even if their token is still cryptographically valid.
 - `requireRole(...roles)` re-reads the current role from MongoDB, so admin role changes and blocks take effect immediately without waiting for token expiry.
 - Public routes: health, event catalog/search/filter/sort/pagination, featured events/organizations, event details, public stats, and any route without auth middleware.
-- Admin APIs reject non-admin tokens with `403 FORBIDDEN_ROLE`; organizer APIs reject non-organizers; attendee checkout/history APIs reject non-attendees.
+- Admin APIs reject non-admin tokens with `403 FORBIDDEN_ROLE`; organizer APIs reject non-organizers; attendee ticket fulfillment and attendee-only booking APIs reject non-attendees.
 
 Error responses use a consistent shape:
 
@@ -107,17 +110,37 @@ Error responses use a consistent shape:
 
 Validation errors include `errors: [{ "path": "field", "message": "..." }]`.
 
-## Booking and Payment Rules
+## Stripe Checkout Flow
 
-- Ticket prices are always computed server-side from the event document; client-supplied amounts are ignored.
-- Each checkout atomically reserves seats with a conditional `capacity: { $gte: quantity }` update and `$inc: { capacity: -quantity }`; concurrent requests can never oversell.
-- Pending checkout holds expire after 31 minutes. `releaseExpiredHolds` restores seats, cancels unpaid bookings, and marks pending payments cancelled. Cleanup runs at checkout and booking-history requests.
-- `POST /api/payments/verify` retrieves the Stripe Checkout Session server-side, validates metadata/amount/currency/owner, and marks the booking and payment paid. Repeating verification is idempotent and never double-charges or double-books.
-- Free events (`price: 0`) skip Stripe and are confirmed immediately; the success page loads the booking by `booking_id`.
+Tixora uses a client-created Checkout Session flow with server-side verification:
+
+1. `tixora-client/src/lib/stripe.js` exports a server-only Stripe client using `STRIPE_SECRET_KEY`.
+2. `tixora-client` `POST /api/checkout_sessions` creates the Stripe Checkout Session:
+   - Ticket booking: `mode: "payment"` with `price_data`; the price is computed from the event document, not trusted from the browser.
+   - Organizer premium: `mode: "subscription"` with the configured Price ID.
+   - Success URLs are `/payment-success?session_id=...` and `/dashboard/organizer/premium-success?session_id=...`; cancel URL is `/cancel?session_id=...`.
+3. The success page retrieves the session with Stripe and calls this API with the user's Bearer token and `{ sessionId }`:
+   - Ticket booking: `POST /api/events/booking`.
+   - Premium upgrade: `PATCH /api/users/upgrade-premium/:email`.
+4. This API verifies the session directly with Stripe before recording the payment or changing entitlements.
+
+### Booking and Payment Rules
+
+- Ticket prices are checked server-side against the event document; a paid session is only fulfilled when its total equals the current event price multiplied by the ticket quantity.
+- `POST /api/events/booking` retrieves the Checkout Session with `payment_intent` and `line_items`, then verifies:
+  - `mode === "payment"`, `metadata.paymentType === "booking"`, and `metadata.email` matches the authenticated attendee.
+  - A single line item whose quantity is 1-10 and matches `metadata.quantity`.
+  - `payment_status === "paid"`, `currency === "usd"`, and `amount_total` matches the event price times quantity.
+  - The event is still approved and upcoming.
+- Seat inventory is protected atomically when fulfillment runs: a conditional `capacity: { $gte: quantity }` update with `$inc: { capacity: -quantity }` prevents overselling by concurrent requests.
+- Booking fulfillment and payment recording are idempotent by `stripeSessionId`; retries return the existing booking/payment without double-booking. If an insert loses a race, the seat decrement is rolled back.
+- If payment succeeded but the event has sold out or is unavailable by fulfillment time, the API returns a `409` explaining that the payment needs support follow-up. Automatic Stripe refunds are outside this practice scope.
+- `PATCH /api/users/upgrade-premium/:email` requires an organizer token for their own email and verifies the subscription session: `mode === "subscription"`, `metadata.paymentType === "premium"`, `metadata.email` matches the organizer, `payment_status === "paid"`, currency `usd`, and a positive total. It upserts a paid premium payment record and sets `isPremium: true` idempotently.
 - Booking lifecycle: `pending -> paid -> completed`, and `pending`/`paid -> cancelled`. Only `pending`/`paid` bookings can be cancelled; only `paid` bookings can be completed. Cancellation restores seats. Completed, cancelled, or unpaid bookings cannot skip transitions.
 - Organizers can complete paid bookings for their own events. Attendees can cancel their own `pending`/`paid` bookings. Admins can cancel any `pending`/`paid` booking.
-- Organizers without `isPremium` can create up to 3 events; premium organizers are unlimited. Premium costs $49 one-time (or `STRIPE_PREMIUM_PRICE_ID`), is verified server-side, and sets `isPremium: true` on the organizer after payment.
-- Paid booking cancellation releases seats for resale. Automatic Stripe refunds are outside this practice scope; payment records remain for audit history.
+- Pending unpaid holds that include `holdExpiresAt` are released after 31 minutes by `releaseExpiredHolds` when booking histories are loaded.
+- Organizers without `isPremium` can create up to 3 events; premium organizers are unlimited.
+- Paid booking cancellation releases seats for resale; payment records remain for audit history.
 
 Stripe test card: `4242 4242 4242 4242` with any future expiry date and any CVC.
 
@@ -148,11 +171,9 @@ All `/api` routes are JSON. Ids are MongoDB ObjectId strings.
 
 | Method | Route | Description |
 | --- | --- | --- |
-| `POST` | `/api/payments/checkout` | Body `{ eventId, quantity }` (1-10); reserves seats and returns Stripe `url`/`sessionId` (or free booking URL) |
-| `POST` | `/api/payments/verify` | Body `{ sessionId }`; server-side verification and idempotent fulfillment |
-| `POST` | `/api/payments/cancel` | Body `{ sessionId }`; expires open Stripe session, cancels pending booking, releases seats |
-| `GET` | `/api/bookings/mine` | Own booking history (expired holds cleaned first) |
-| `GET` | `/api/bookings/:id` | Own booking + payment (used for free-event success page) |
+| `POST` | `/api/events/booking` | Body `{ sessionId }`; verifies a paid ticket Checkout Session, atomically reserves seats, records booking/payment idempotently |
+| `GET` | `/api/bookings/mine` | Own booking history |
+| `GET` | `/api/bookings/:id` | Own booking + payment |
 | `PATCH` | `/api/bookings/:id/cancel` | Cancels own `pending`/`paid` booking; optional `{ reason }`; releases seats |
 | `GET` | `/api/stats/attendee` | Booking/ticket/spending stats |
 
@@ -167,8 +188,7 @@ All `/api` routes are JSON. Ids are MongoDB ObjectId strings.
 | `POST` | `/api/events` | Create event; validated, future date, defaults to `pending`; free-tier limit 3 |
 | `PATCH` | `/api/events/:id` | Update own event (ownership enforced); resubmits as `pending` and clears rejection |
 | `DELETE` | `/api/events/:id` | Delete own event; blocked if active bookings exist |
-| `POST` | `/api/payments/premium/checkout` | Create Stripe Checkout Session for premium upgrade |
-| `POST` | `/api/payments/premium/verify` | Body `{ sessionId }`; verifies payment, idempotently sets `isPremium` |
+| `PATCH` | `/api/users/upgrade-premium/:email` | Body `{ sessionId }`; verifies own paid subscription session and idempotently sets `isPremium` |
 | `GET` | `/api/bookings/organizer` | Bookings for own events (attendees list) |
 | `PATCH` | `/api/bookings/:id/complete` | Complete own `paid` booking |
 | `GET` | `/api/stats/organizer` | Events, moderation, revenue, tickets, unique attendees, free-limit stats |
@@ -228,5 +248,5 @@ npm test        # node --test (test placeholder)
 - Set `CLIENT_URL` to the deployed client origin and the client's `NEXT_PUBLIC_BASE_URL` to the deployed API URL.
 - Use the same MongoDB database name in both apps.
 - Configure Google OAuth redirect URI for both local and production client origins.
-- Use Stripe test keys for practice/testing; switch to live keys and a production price if needed.
+- Configure `STRIPE_SECRET_KEY` in both apps and `STRIPE_PREMIUM_PRICE_ID` in the client; use Stripe test keys for practice/testing and switch to live keys and a production price if needed.
 - The client README contains live links and the required token-storage design note once deployed.

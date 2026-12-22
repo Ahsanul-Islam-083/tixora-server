@@ -172,18 +172,6 @@ const featuredQuerySchema = z.object({
   ),
 });
 
-const checkoutSchema = z.object({
-  eventId: z
-    .string()
-    .trim()
-    .regex(/^[a-f\d]{24}$/i, 'Invalid event id'),
-  quantity: z.coerce
-    .number({ message: 'Quantity must be a number' })
-    .int('Quantity must be a whole number')
-    .min(1, 'Quantity must be at least 1')
-    .max(10, 'You can book at most 10 tickets per order'),
-});
-
 const sessionIdSchema = z.object({
   sessionId: z
     .string()
@@ -322,7 +310,6 @@ module.exports = {
   eventUpdateSchema,
   eventListQuerySchema,
   featuredQuerySchema,
-  checkoutSchema,
   sessionIdSchema,
   cancelBookingSchema,
   adminUsersQuerySchema,

@@ -7,16 +7,32 @@ const {
   eventUpdateSchema,
   eventListQuerySchema,
   featuredQuerySchema,
+  sessionIdSchema,
 } = require('../utils/schemas');
+const {
+  stripe,
+  paymentsNotConfigured,
+  getPaymentIntentId,
+  isMissingStripeResource,
+  retrieveCheckoutSession,
+} = require('../services/stripeService');
 
 const router = express.Router();
 const organizerOnly = [verifyToken, verifyNotBlocked, requireRole('organizer')];
+const attendeeOnly = [verifyToken, verifyNotBlocked, requireRole('attendee')];
 
 const eventsCollection = (req) => req.app.locals.db.collection('events');
 const organizationsCollection = (req) => req.app.locals.db.collection('organizations');
 const bookingsCollection = (req) => req.app.locals.db.collection('bookings');
 
 const FREE_ORGANIZER_EVENT_LIMIT = 3;
+
+const getLineItemQuantity = (session) => {
+  const items = session.line_items?.data;
+  if (!Array.isArray(items) || items.length !== 1) return null;
+  const quantity = items[0].quantity;
+  return Number.isInteger(quantity) && quantity >= 1 ? quantity : null;
+};
 
 const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
@@ -149,6 +165,207 @@ router.get('/:id', async (req, res) => {
   }
   return res.json({ event });
 });
+
+router.post(
+  '/booking',
+  ...attendeeOnly,
+  validateBody(sessionIdSchema),
+  async (req, res) => {
+    if (!stripe) return paymentsNotConfigured(res);
+
+    const db = req.app.locals.db;
+    const events = db.collection('events');
+    const bookings = db.collection('bookings');
+    const payments = db.collection('payments');
+    const { sessionId } = req.body;
+
+    let session;
+    try {
+      session = await retrieveCheckoutSession(sessionId, ['payment_intent', 'line_items']);
+    } catch (error) {
+      if (isMissingStripeResource(error)) {
+        return res.status(404).json({
+          code: 'CHECKOUT_SESSION_NOT_FOUND',
+          message: 'Checkout session not found.',
+        });
+      }
+      console.error('Stripe booking session retrieval failed:', error.message);
+      return res.status(502).json({
+        code: 'PAYMENT_PROVIDER_ERROR',
+        message: 'Unable to verify the payment right now. Please try again.',
+      });
+    }
+
+    const metadata = session.metadata || {};
+    const currentEmail = String(req.dbUser.email || '').trim().toLowerCase();
+    const metaEmail = String(metadata.email || '').trim().toLowerCase();
+    const quantity = getLineItemQuantity(session);
+
+    if (
+      session.mode !== 'payment' ||
+      metadata.paymentType !== 'booking' ||
+      metaEmail !== currentEmail ||
+      !ObjectId.isValid(metadata.eventId || '') ||
+      quantity === null ||
+      Number(metadata.quantity) !== quantity
+    ) {
+      return res.status(409).json({
+        code: 'PAYMENT_MISMATCH',
+        message: 'This checkout session does not match a ticket booking for your account.',
+      });
+    }
+    if (session.payment_status !== 'paid') {
+      return res.status(409).json({
+        code: 'PAYMENT_NOT_COMPLETED',
+        message: 'Payment has not been completed yet.',
+      });
+    }
+    if (session.currency !== 'usd' || !(session.amount_total > 0)) {
+      return res.status(409).json({
+        code: 'PAYMENT_MISMATCH',
+        message: 'The payment details are invalid.',
+      });
+    }
+
+    const eventId = new ObjectId(metadata.eventId);
+    const respondWithExisting = async (booking) => {
+      if (booking.attendeeEmail !== req.dbUser.email) {
+        return res.status(403).json({
+          code: 'FORBIDDEN',
+          message: 'This checkout session belongs to another attendee.',
+        });
+      }
+      const payment = await payments.findOne({
+        stripeSessionId: session.id,
+        paymentType: 'ticket',
+      });
+      return res.json({
+        alreadyProcessed: true,
+        booking,
+        payment: payment || null,
+      });
+    };
+
+    const existing = await bookings.findOne({ stripeSessionId: session.id });
+    if (existing) return respondWithExisting(existing);
+
+    const event = await events.findOne({ _id: eventId, status: 'approved' });
+    if (!event) {
+      return res.status(404).json({
+        code: 'EVENT_NOT_AVAILABLE',
+        message:
+          'This event is no longer available for booking. Please contact support about your payment.',
+      });
+    }
+
+    const expectedCents = Math.round(Number(event.price) * 100) * quantity;
+    if (expectedCents <= 0 || session.amount_total !== expectedCents) {
+      return res.status(409).json({
+        code: 'PAYMENT_MISMATCH',
+        message: 'The amount paid does not match this event. Please contact support.',
+      });
+    }
+    if (new Date(event.date).getTime() <= Date.now()) {
+      return res.status(409).json({
+        code: 'EVENT_ENDED',
+        message: 'This event has already taken place. Please contact support about your payment.',
+      });
+    }
+
+    const now = new Date();
+    const reservation = await events.updateOne(
+      { _id: event._id, status: 'approved', capacity: { $gte: quantity } },
+      { $inc: { capacity: -quantity }, $set: { updatedAt: now } }
+    );
+    if (reservation.modifiedCount !== 1) {
+      const raced = await bookings.findOne({ stripeSessionId: session.id });
+      if (raced) return respondWithExisting(raced);
+      return res.status(409).json({
+        code: 'INSUFFICIENT_CAPACITY',
+        message:
+          'Your payment succeeded, but not enough seats remain for this event. Please contact support for a refund.',
+      });
+    }
+
+    const paymentIntentId = getPaymentIntentId(session);
+    const transactionId = paymentIntentId || session.id;
+    const amount = session.amount_total / 100;
+    const bookingDoc = {
+      eventId: event._id,
+      eventTitle: event.title,
+      eventDate: event.date,
+      eventLocation: event.location || '',
+      organizationEmail: event.organizationEmail || '',
+      organizationName: event.organizationName || '',
+      attendeeEmail: req.dbUser.email,
+      attendeeName: req.dbUser.name || 'Tixora Attendee',
+      quantity,
+      unitPrice: Number(event.price),
+      amount,
+      currency: session.currency,
+      status: 'paid',
+      paymentStatus: 'paid',
+      transactionId,
+      stripeSessionId: session.id,
+      stripePaymentIntentId: paymentIntentId,
+      holdExpiresAt: null,
+      createdAt: now,
+      updatedAt: now,
+      paidAt: now,
+      cancelledAt: null,
+      cancelledBy: '',
+      completedAt: null,
+      cancellationReason: null,
+    };
+
+    let bookingId;
+    try {
+      const insert = await bookings.insertOne(bookingDoc);
+      bookingId = insert.insertedId;
+    } catch (error) {
+      await events.updateOne({ _id: event._id }, { $inc: { capacity: quantity } });
+      if (error?.code === 11000) {
+        const duplicate = await bookings.findOne({ stripeSessionId: session.id });
+        if (duplicate) return respondWithExisting(duplicate);
+      }
+      throw error;
+    }
+    bookingDoc._id = bookingId;
+
+    const paymentDoc = {
+      userEmail: req.dbUser.email,
+      userName: req.dbUser.name || 'Tixora Attendee',
+      amount,
+      currency: session.currency,
+      paymentType: 'ticket',
+      paymentStatus: 'paid',
+      transactionId,
+      bookingId,
+      eventId: event._id,
+      eventTitle: event.title,
+      organizationEmail: event.organizationEmail || '',
+      stripeSessionId: session.id,
+      stripePaymentIntentId: paymentIntentId,
+      paidAt: now,
+      updatedAt: now,
+    };
+    await payments.updateOne(
+      { stripeSessionId: session.id, paymentType: 'ticket' },
+      { $set: paymentDoc, $setOnInsert: { createdAt: now } },
+      { upsert: true }
+    );
+    const payment = await payments.findOne({
+      stripeSessionId: session.id,
+      paymentType: 'ticket',
+    });
+
+    return res.status(201).json({
+      alreadyProcessed: false,
+      booking: bookingDoc,
+      payment: payment || null,
+    });
+  }
+);
 
 router.post('/', ...organizerOnly, validateBody(eventCreateSchema), async (req, res) => {
   const collection = eventsCollection(req);
