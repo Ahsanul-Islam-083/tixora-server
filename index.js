@@ -9,6 +9,8 @@ const { verifyToken, verifyNotBlocked } = require('./middleware/auth');
 const organizationsRouter = require('./routes/organizations');
 const eventsRouter = require('./routes/events');
 const paymentsRouter = require('./routes/payments');
+const bookingsRouter = require('./routes/bookings');
+const statsRouter = require('./routes/stats');
 
 const app = express();
 const port = Number(process.env.PORT) || 8080;
@@ -67,6 +69,8 @@ async function start() {
   app.use('/api/organizations', organizationsRouter);
   app.use('/api/events', eventsRouter);
   app.use('/api/payments', paymentsRouter);
+  app.use('/api/bookings', bookingsRouter);
+  app.use('/api/stats', statsRouter);
 
   app.use((err, req, res, next) => {
     console.error('Unhandled API error:', err);

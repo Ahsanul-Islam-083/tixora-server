@@ -8,12 +8,16 @@ const { releaseBookingHold, releaseExpiredHolds } = require('../services/booking
 
 const router = express.Router();
 const attendeeOnly = [verifyToken, verifyNotBlocked, requireRole('attendee')];
+const organizerOnly = [verifyToken, verifyNotBlocked, requireRole('organizer')];
+const authOnly = [verifyToken, verifyNotBlocked];
 
 const stripeSecretKey = process.env.STRIPE_SECRET_KEY;
 const stripe = stripeSecretKey ? new Stripe(stripeSecretKey) : null;
 const clientUrl = (process.env.CLIENT_URL || 'http://localhost:3000').replace(/\/+$/, '');
+const premiumPriceId = process.env.STRIPE_PREMIUM_PRICE_ID || null;
 
 const HOLD_MINUTES = 31;
+const PREMIUM_PRICE_USD = 49;
 
 const getPaymentIntentId = (session) => {
   if (!session.payment_intent) return null;
@@ -27,6 +31,15 @@ const paymentInProgress = (res) =>
     code: 'PAYMENTS_NOT_CONFIGURED',
     message: 'Online payments are not configured yet. Please try again later.',
   });
+
+router.get('/mine', ...authOnly, async (req, res) => {
+  const payments = await req.app.locals.db
+    .collection('payments')
+    .find({ userEmail: req.dbUser.email })
+    .sort({ createdAt: -1 })
+    .toArray();
+  res.json({ payments });
+});
 
 router.post('/checkout', ...attendeeOnly, validateBody(checkoutSchema), async (req, res) => {
   if (!stripe) return paymentInProgress(res);
@@ -478,5 +491,199 @@ router.post('/cancel', ...attendeeOnly, validateBody(sessionIdSchema), async (re
     booking: released,
   });
 });
+
+router.post('/premium/checkout', ...organizerOnly, async (req, res) => {
+  if (req.dbUser.isPremium) {
+    return res.status(409).json({
+      code: 'ALREADY_PREMIUM',
+      message: 'Your organizer account is already Premium.',
+    });
+  }
+  if (!stripe) return paymentInProgress(res);
+
+  const lineItem = premiumPriceId
+    ? { price: premiumPriceId, quantity: 1 }
+    : {
+        price_data: {
+          currency: 'usd',
+          product_data: {
+            name: 'Tixora Premium',
+            description: 'Unlimited events for organizers',
+          },
+          unit_amount: PREMIUM_PRICE_USD * 100,
+        },
+        quantity: 1,
+      };
+
+  let session;
+  try {
+    session = await stripe.checkout.sessions.create({
+      mode: 'payment',
+      payment_method_types: ['card'],
+      customer_email: req.dbUser.email,
+      client_reference_id: req.dbUser._id?.toString(),
+      line_items: [lineItem],
+      success_url: `${clientUrl}/dashboard/organizer/premium?session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${clientUrl}/dashboard/organizer/premium?checkout=cancelled`,
+      metadata: {
+        type: 'premium',
+        email: req.dbUser.email,
+        userId: req.dbUser._id ? req.dbUser._id.toString() : '',
+      },
+    });
+  } catch (error) {
+    console.error('Stripe premium checkout session creation failed:', error.message);
+    return res.status(502).json({
+      code: 'PAYMENT_SESSION_FAILED',
+      message: 'Unable to start the premium checkout. Please try again.',
+    });
+  }
+
+  const now = new Date();
+  const amount =
+    typeof session.amount_total === 'number'
+      ? session.amount_total / 100
+      : PREMIUM_PRICE_USD;
+
+  await req.app.locals.db.collection('payments').updateOne(
+    { stripeSessionId: session.id },
+    {
+      $setOnInsert: {
+        userEmail: req.dbUser.email,
+        userName: req.dbUser.name || 'Tixora Organizer',
+        amount,
+        currency: 'usd',
+        paymentType: 'premium',
+        paymentStatus: 'pending',
+        transactionId: session.id,
+        bookingId: null,
+        eventId: null,
+        eventTitle: null,
+        organizationEmail: req.dbUser.email,
+        stripeSessionId: session.id,
+        stripePaymentIntentId: null,
+        createdAt: now,
+        paidAt: null,
+        updatedAt: now,
+      },
+    },
+    { upsert: true }
+  );
+
+  return res.status(201).json({ url: session.url, sessionId: session.id });
+});
+
+router.post(
+  '/premium/verify',
+  ...organizerOnly,
+  validateBody(sessionIdSchema),
+  async (req, res) => {
+    if (!stripe) return paymentInProgress(res);
+
+    const db = req.app.locals.db;
+    const payments = db.collection('payments');
+    const users = db.collection('user');
+    const { sessionId } = req.body;
+
+    const payment = await payments.findOne({
+      stripeSessionId: sessionId,
+      paymentType: 'premium',
+    });
+    if (!payment) {
+      return res.status(404).json({
+        code: 'PAYMENT_NOT_FOUND',
+        message: 'No premium payment was found for this checkout session.',
+      });
+    }
+    if (payment.userEmail !== req.dbUser.email) {
+      return res.status(403).json({
+        code: 'FORBIDDEN',
+        message: 'You cannot verify a premium upgrade for another user.',
+      });
+    }
+
+    const markPremium = async () => {
+      await users.updateOne(
+        { email: req.dbUser.email },
+        { $set: { isPremium: true, updatedAt: new Date() } }
+      );
+    };
+
+    if (payment.paymentStatus === 'paid') {
+      await markPremium();
+      return res.json({ alreadyProcessed: true, isPremium: true, payment });
+    }
+
+    let session;
+    try {
+      session = await stripe.checkout.sessions.retrieve(sessionId, {
+        expand: ['payment_intent'],
+      });
+    } catch (error) {
+      console.error('Stripe premium session retrieval failed:', error.message);
+      return res.status(502).json({
+        code: 'PAYMENT_PROVIDER_ERROR',
+        message: 'Unable to verify the premium payment right now. Please try again.',
+      });
+    }
+
+    if (
+      session.metadata?.type !== 'premium' ||
+      session.metadata?.email !== req.dbUser.email
+    ) {
+      return res.status(409).json({
+        code: 'PAYMENT_MISMATCH',
+        message: 'This checkout session does not match your premium upgrade.',
+      });
+    }
+    if (session.payment_status !== 'paid') {
+      return res.status(409).json({
+        code: 'PAYMENT_NOT_COMPLETED',
+        message: 'Payment has not been completed yet.',
+      });
+    }
+    if (session.currency !== 'usd' || !(session.amount_total > 0)) {
+      return res.status(409).json({
+        code: 'PAYMENT_MISMATCH',
+        message: 'The premium payment details are invalid.',
+      });
+    }
+
+    const paymentIntentId = getPaymentIntentId(session);
+    const paidAt = new Date();
+    const claim = await payments.updateOne(
+      { _id: payment._id, paymentStatus: { $ne: 'paid' } },
+      {
+        $set: {
+          paymentStatus: 'paid',
+          transactionId: paymentIntentId || session.id,
+          stripePaymentIntentId: paymentIntentId,
+          paidAt,
+          updatedAt: paidAt,
+        },
+      }
+    );
+
+    if (claim.modifiedCount !== 1) {
+      const latest = await payments.findOne({ _id: payment._id });
+      if (latest?.paymentStatus === 'paid') {
+        await markPremium();
+        return res.json({ alreadyProcessed: true, isPremium: true, payment: latest });
+      }
+      return res.status(409).json({
+        code: 'PAYMENT_STATE_CHANGED',
+        message: 'The payment state changed while verifying. Please refresh.',
+      });
+    }
+
+    await markPremium();
+    const updatedPayment = await payments.findOne({ _id: payment._id });
+    return res.json({
+      alreadyProcessed: false,
+      isPremium: true,
+      payment: updatedPayment,
+    });
+  }
+);
 
 module.exports = router;

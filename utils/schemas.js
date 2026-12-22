@@ -192,6 +192,16 @@ const sessionIdSchema = z.object({
     .max(255, 'Checkout session id is too long'),
 });
 
+const cancelBookingSchema = z
+  .object({
+    reason: z
+      .string()
+      .trim()
+      .max(300, 'Cancellation reason must be 300 characters or fewer')
+      .optional(),
+  })
+  .default({});
+
 module.exports = {
   organizationSchema,
   organizationUpdateSchema,
@@ -201,5 +211,6 @@ module.exports = {
   featuredQuerySchema,
   checkoutSchema,
   sessionIdSchema,
+  cancelBookingSchema,
   EVENT_SORTS,
 };
