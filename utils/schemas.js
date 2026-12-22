@@ -172,6 +172,26 @@ const featuredQuerySchema = z.object({
   ),
 });
 
+const checkoutSchema = z.object({
+  eventId: z
+    .string()
+    .trim()
+    .regex(/^[a-f\d]{24}$/i, 'Invalid event id'),
+  quantity: z.coerce
+    .number({ message: 'Quantity must be a number' })
+    .int('Quantity must be a whole number')
+    .min(1, 'Quantity must be at least 1')
+    .max(10, 'You can book at most 10 tickets per order'),
+});
+
+const sessionIdSchema = z.object({
+  sessionId: z
+    .string()
+    .trim()
+    .min(5, 'Checkout session id is required')
+    .max(255, 'Checkout session id is too long'),
+});
+
 module.exports = {
   organizationSchema,
   organizationUpdateSchema,
@@ -179,5 +199,7 @@ module.exports = {
   eventUpdateSchema,
   eventListQuerySchema,
   featuredQuerySchema,
+  checkoutSchema,
+  sessionIdSchema,
   EVENT_SORTS,
 };
